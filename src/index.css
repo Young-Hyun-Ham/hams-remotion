@@ -1,0 +1,100 @@
+:root {
+  color-scheme: light;
+  --site-background: light-dark(#f2f6fb, #17172a);
+  --site-surface: light-dark(#ffffff, #232238);
+  --site-text: light-dark(#142b46, #f5f2ff);
+  --site-muted: light-dark(#425773, #b7b3cd);
+  --site-border: light-dark(#697f97, #85829e);
+  --site-accent: light-dark(#155f55, #79e4d2);
+  --site-button: light-dark(#edf3fa, #302f47);
+  --site-input: light-dark(#ffffff, #19192b);
+  --site-selected: light-dark(#d2ebea, #344d56);
+  --site-error: light-dark(#a31932, #ffb1b7);
+  --site-track: light-dark(#e5edf7, #1c1b30);
+  --site-grid: light-dark(#a7b8cd, #65637c);
+  --site-clip: light-dark(#d7e6f9, #395575);
+  --site-file: light-dark(#214d83, #33475d);
+  --site-stage: light-dark(#e5edf7, #202033);
+  --site-backdrop: light-dark(#142b4670, #10101bb0);
+  font-family: system-ui, "Malgun Gothic", sans-serif;
+  background: var(--site-background);
+  color: var(--site-text);
+  accent-color: var(--site-accent);
+}
+:root[data-site-theme="dark"] {
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-site-theme]) {
+    color-scheme: dark;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-width: 260px;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+button {
+  color: inherit;
+  cursor: pointer;
+  border: 1px solid var(--site-border);
+  border-radius: 8px;
+  background: var(--site-button);
+  padding: 7px 10px;
+}
+button:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+:is(button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--site-accent);
+  outline-offset: 2px;
+}
+.site-theme-control {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 8px 6px;
+  border: 1px solid var(--site-border);
+  border-radius: 8px;
+  font-size: 0.85rem;
+}
+.site-theme-control label {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  cursor: pointer;
+}
+.site-theme-control input {
+  margin: 0;
+}
+
+.video-chat {
+  --site-chat-contrast: #fff;
+}
+.video-chat:is([data-chatbot-theme="orange"], [data-chatbot-theme="green"]) {
+  --site-chat-contrast: #000;
+}
+.video-chat :is(input[type="number"], textarea) {
+  color: var(--site-text);
+  background: var(--site-input);
+  border: 1px solid var(--site-border);
+}
+.video-chat [role="alert"] {
+  color: var(--site-error);
+}
+.video-chat :is(button[aria-pressed="true"], button[aria-current="true"]) {
+  outline: 2px solid var(--site-accent);
+  outline-offset: -3px;
+}

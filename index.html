@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>동영상 AI 편집</title>
+    <script>
+      try {
+        const theme = localStorage.getItem("hams-remotion.site-theme");
+        if (theme === "light" || theme === "dark")
+          document.documentElement.dataset.siteTheme = theme;
+      } catch {
+        // The stylesheet follows the OS when storage is unavailable.
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
