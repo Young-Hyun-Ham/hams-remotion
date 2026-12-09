@@ -66,6 +66,24 @@ export const overlaySchema = z.strictObject({
     })
     .optional(),
 });
+export const clipEffectsSchema = overlaySchema.pick({
+  position: true,
+  endPosition: true,
+  size: true,
+  scaleX: true,
+  scaleY: true,
+  startScale: true,
+  middleScale: true,
+  endScale: true,
+  startRotation: true,
+  endRotation: true,
+  startOpacity: true,
+  endOpacity: true,
+  easing: true,
+  motion: true,
+}).partial({ size: true });
+export type ClipEffects = z.infer<typeof clipEffectsSchema>;
+
 const identified = overlaySchema.extend({ id });
 const operation = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("addOverlay"), overlay: overlaySchema }),

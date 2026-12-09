@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ClipEffects } from "./edits.ts";
 
 const time = z.number().int().min(0).max(2_000_000_000);
 export const mediaTypes = [
@@ -61,6 +62,8 @@ export type TimelineOptions = {
   appendedVideoIds?: string[];
   layerNames?: Record<string, string>;
   videoWindows?: Record<string, { start: number; end: number }>;
+  clipEffects?: Record<string, ClipEffects>;
+  removedClipIds?: string[];
 };
 export const outputDurationLimit = 2_000_000_000;
 export const originalEndLimit = 100_000;
@@ -278,16 +281,21 @@ export function compileTimeline(
       ];
     })
     .sort((a, b) => a.from - b.from);
+  const removed = new Set(options?.removedClipIds);
+  const activeSegments = placedSegments.filter(
+    ({ clip }) => !removed.has(clips[clip].id ?? ""),
+  );
+  const activeImages = (options?.images ?? []).filter(({ id }) => !removed.has(id));
   const spans = [...placedSegments, ...(options?.images ?? [])].sort(
     (a, b) => a.from - b.from,
   );
   if (
     spans.some((item) => item.from < 0) ||
-    placedSegments.some(
+    activeSegments.some(
       (item, index) =>
         index > 0 &&
         item.from <
-          placedSegments[index - 1].from + placedSegments[index - 1].frames,
+          activeSegments[index - 1].from + activeSegments[index - 1].frames,
     )
   ) {
     throw new Error("클립 배치가 겹칩니다. 다른 위치를 선택해 주세요.");
@@ -310,7 +318,7 @@ export function compileTimeline(
   }
   const frames =
     outputDuration === undefined ? autoFrames : frame(outputDuration);
-  const visibleSegments = placedSegments
+  const visibleSegments = activeSegments
     .filter((item) => item.from < frames)
     .map((item) =>
       item.from + item.frames <= frames
@@ -326,14 +334,14 @@ export function compileTimeline(
             ),
           },
     );
-  const visibleImages = (options?.images ?? [])
+  const visibleImages = activeImages
     .filter((item) => item.from < frames)
     .map((item) => ({
       ...item,
       frames: Math.min(item.frames, frames - item.from),
     }));
   return {
-    segments: placedSegments,
+    segments: activeSegments,
     visibleSegments,
     visibleImages,
     videoFrames,

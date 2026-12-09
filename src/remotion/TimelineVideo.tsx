@@ -18,6 +18,7 @@ import {
   type TimelineClip,
   type TimelineOptions,
 } from "../editor/timeline";
+import { animatedLayerStyle } from "./animated-layer-style";
 import { Overlay } from "./Overlay";
 
 export type TimelineVideoProps = {
@@ -27,7 +28,7 @@ export type TimelineVideoProps = {
   motion: MotionData;
   timeline?: TimelineOptions;
   hidden?: string[];
-  images?: { id: string; src: string }[];
+  images?: { id: string; src: string; width: number; height: number }[];
 };
 
 const activeAt = (
@@ -115,6 +116,7 @@ function VideoLayer({
   commands,
   gain,
   transitionGain,
+  selectable,
 }: {
   segment: Segment;
   clip: TimelineClip;
@@ -122,10 +124,12 @@ function VideoLayer({
   commands: MediaCommand[];
   gain: number;
   transitionGain: (frame: number) => number;
+  selectable: boolean;
 }) {
   return (
     <div
       data-web-source-plane=""
+      data-web-overlay={selectable ? clip.id : undefined}
       style={{ position: "absolute", ...box, opacity: gain }}
     >
       <Video
@@ -166,23 +170,35 @@ export function TimelineVideo({
   const { segments } = compileTimeline(clips, commands, fps, timeline);
   const visibleOverlays = overlays.filter(({ id }) => !hidden.includes(id));
   const imageLayers = timeline?.images?.map(({ id, from, frames }) => {
-    if (frame < from || frame >= from + frames || hidden.includes(id))
+    if (frame < from || frame >= from + frames || hidden.includes(id) ||
+      timeline.removedClipIds?.includes(id))
       return null;
-    const src = images.find((item) => item.id === id)?.src;
+    const image = images.find((item) => item.id === id);
+    if (!image) return null;
+    const effects = timeline?.clipEffects?.[id];
+    const animation = effects && animatedLayerStyle(effects, frame - from, frames);
+    const fit = effects?.size
+      ? effects.size / Math.max(image.width, image.height)
+      : Math.min(width / image.width, height / image.height);
     return (
-      src && (
+      <div
+        key={id}
+        data-web-overlay={id}
+        style={{
+          position: "absolute",
+          left: animation?.left ?? "50%",
+          top: animation?.top ?? "50%",
+          width: image.width * fit,
+          height: image.height * fit,
+          transform: animation?.transform ?? "translate(-50%, -50%)",
+          opacity: animation?.opacity,
+        }}
+      >
         <Img
-          key={id}
-          src={src}
-          style={{
-            position: "absolute",
-            inset: 0,
-            width: "100%",
-            height: "100%",
-            objectFit: "contain",
-          }}
+          src={image.src}
+          style={{ display: "block", width: "100%", height: "100%", objectFit: "contain" }}
         />
-      )
+      </div>
     );
   });
   const outputOverlays = visibleOverlays
@@ -299,121 +315,156 @@ export function TimelineVideo({
       sourceFrame >= toFrame(item.startMs) && sourceFrame < toFrame(item.endMs),
   );
 
+  const effects = clip.id ? timeline?.clipEffects?.[clip.id] : undefined;
+  const clipSegments = effects && segments.filter(({ clip }) => clip === segment.clip);
+  const first = clipSegments?.[0];
+  const last = clipSegments?.at(-1);
+  const animation = effects && first && last && animatedLayerStyle(
+    effects, frame - first.from, last.from + last.frames - first.from,
+  );
+  const sizeScale = effects?.size ? effects.size / Math.max(box.width, box.height) : 1;
+  const centerX = box.left + box.width / 2;
+  const centerY = box.top + box.height / 2;
+  const translateX = animation
+    ? (animation.x - 0.5) * width + box.width * (animation.shift + 50) / 100
+    : 0;
+  const translateY = animation ? (animation.y - 0.5) * height + animation.offset : 0;
+  const sourceTransform = animation
+    ? `translate(${translateX}px, ${translateY}px) ${animation.rotateScale} scale(${sizeScale})`
+    : undefined;
+  const projectEyes = (point: { x: number; y: number }) => {
+    if (!animation) return project(point);
+    const x = (point.x - 0.5) * box.width * sizeScale * animation.scaleX;
+    const y = (point.y - 0.5) * box.height * sizeScale * animation.scaleY;
+    const angle = animation.rotation * Math.PI / 180;
+    return {
+      x: (centerX + translateX + x * Math.cos(angle) - y * Math.sin(angle)) / width,
+      y: (centerY + translateY + x * Math.sin(angle) + y * Math.cos(angle)) / height,
+    };
+  };
+
   return (
     <AbsoluteFill
       data-web-composition=""
       style={{ backgroundColor: "#000", overflow: "hidden" }}
     >
-      {segments.map((item, index) => (
-        <Sequence
-          key={item.from}
-          from={item.from}
-          durationInFrames={item.frames}
-          layout="none"
-        >
-          <VideoLayer
-            segment={item}
-            clip={clips[item.clip]}
-            box={box}
-            commands={commands}
-            gain={sourceHidden ? 0 : gain}
-            transitionGain={(at) => fadeFor(index, at)}
-          />
-        </Sequence>
-      ))}
-      {!sourceHidden &&
-        visibleOverlays.map(
-          (item) =>
-            item.kind === "patch" &&
-            item.backgroundPatch &&
-            item.patchImage &&
-            activeAt(item, sourceFrame) && (
-              <Img
+      <AbsoluteFill style={{
+        transform: sourceTransform,
+        transformOrigin: `${centerX}px ${centerY}px`,
+        opacity: animation?.opacity,
+      }}>
+        {segments.map((item, index) => (
+          <Sequence
+            key={item.from}
+            from={item.from}
+            durationInFrames={item.frames}
+            layout="none"
+          >
+            <VideoLayer
+              segment={item}
+              clip={clips[item.clip]}
+              box={box}
+              commands={commands}
+              gain={sourceHidden ? 0 : gain}
+              selectable={!sourceHidden}
+              transitionGain={(at) => fadeFor(index, at)}
+            />
+          </Sequence>
+        ))}
+        {!sourceHidden &&
+          visibleOverlays.map(
+            (item) =>
+              item.kind === "patch" &&
+              item.backgroundPatch &&
+              item.patchImage &&
+              activeAt(item, sourceFrame) && (
+                <Img
+                  key={item.id}
+                  src={item.patchImage}
+                  style={{
+                    position: "absolute",
+                    ...box,
+                    opacity: gain,
+                    objectFit: "contain",
+                    clipPath: patchClipPath(item),
+                  }}
+                />
+              ),
+          )}
+        {!sourceHidden &&
+          visibleOverlays.map((item) => {
+            if (item.kind !== "subject" || !activeAt(item, sourceFrame))
+              return null;
+            const track = item.subjectFrames;
+            if (!track || track.clipId !== clip.id) return null;
+            const mask =
+              track.masks[
+                sourceFrame -
+                  segment.sourceFrame +
+                  segment.clipFrame -
+                  track.start
+              ];
+            if (!mask) return null;
+            return (
+              <div
                 key={item.id}
-                src={item.patchImage}
+                data-web-subject-background=""
                 style={{
                   position: "absolute",
                   ...box,
                   opacity: gain,
-                  objectFit: "contain",
-                  clipPath: patchClipPath(item),
+                  pointerEvents: "none",
+                  backdropFilter:
+                    item.subjectBackground?.fill === "blur"
+                      ? `blur(${item.subjectBackground.blurRadius ?? defaultSubjectBlur}px)`
+                      : undefined,
+                  backgroundColor:
+                    item.subjectBackground?.fill === "blur"
+                      ? undefined
+                      : item.subjectBackground?.color,
+                  backgroundImage: item.subjectImage
+                    ? "url(" + item.subjectImage + ")"
+                    : undefined,
+                  backgroundSize: "cover",
+                  backgroundPosition: "center",
+                  maskImage: "url(" + mask + ")",
+                  maskSize: "100% 100%",
+                  maskRepeat: "no-repeat",
                 }}
               />
-            ),
-        )}
-      {!sourceHidden &&
-        visibleOverlays.map((item) => {
-          if (item.kind !== "subject" || !activeAt(item, sourceFrame))
-            return null;
-          const track = item.subjectFrames;
-          if (!track || track.clipId !== clip.id) return null;
-          const mask =
-            track.masks[
-              sourceFrame -
-                segment.sourceFrame +
-                segment.clipFrame -
-                track.start
-            ];
-          if (!mask) return null;
+            );
+          })}
+        {boxes.map(([y1, x1, y2, x2], index) => {
+          const first = project({ x: (x1 - 10) / 1000, y: (y1 - 10) / 1000 });
+          const last = project({ x: (x2 + 10) / 1000, y: (y2 + 10) / 1000 });
           return (
             <div
-              key={item.id}
-              data-web-subject-background=""
+              key={index}
               style={{
                 position: "absolute",
-                ...box,
-                opacity: gain,
-                pointerEvents: "none",
-                backdropFilter:
-                  item.subjectBackground?.fill === "blur"
-                    ? `blur(${item.subjectBackground.blurRadius ?? defaultSubjectBlur}px)`
-                    : undefined,
-                backgroundColor:
-                  item.subjectBackground?.fill === "blur"
-                    ? undefined
-                    : item.subjectBackground?.color,
-                backgroundImage: item.subjectImage
-                  ? "url(" + item.subjectImage + ")"
-                  : undefined,
-                backgroundSize: "cover",
-                backgroundPosition: "center",
-                maskImage: "url(" + mask + ")",
-                maskSize: "100% 100%",
-                maskRepeat: "no-repeat",
+                display: "grid",
+                gridTemplateColumns: "repeat(8, 1fr)",
+                gridTemplateRows: "repeat(3, 1fr)",
+                left: first.x * width,
+                top: first.y * height,
+                width: (last.x - first.x) * width,
+                height: (last.y - first.y) * height,
               }}
-            />
+            >
+              {Array.from({ length: 24 }, (_, i) => (
+                <span
+                  key={i}
+                  style={{
+                    backgroundColor: ["#252525", "#666", "#444", "#8c8c8c"][
+                      (i * 7 + Math.floor(i / 8)) % 4
+                    ],
+                  }}
+                />
+              ))}
+            </div>
           );
         })}
-      {boxes.map(([y1, x1, y2, x2], index) => {
-        const first = project({ x: (x1 - 10) / 1000, y: (y1 - 10) / 1000 });
-        const last = project({ x: (x2 + 10) / 1000, y: (y2 + 10) / 1000 });
-        return (
-          <div
-            key={index}
-            style={{
-              position: "absolute",
-              display: "grid",
-              gridTemplateColumns: "repeat(8, 1fr)",
-              gridTemplateRows: "repeat(3, 1fr)",
-              left: first.x * width,
-              top: first.y * height,
-              width: (last.x - first.x) * width,
-              height: (last.y - first.y) * height,
-            }}
-          >
-            {Array.from({ length: 24 }, (_, i) => (
-              <span
-                key={i}
-                style={{
-                  backgroundColor: ["#252525", "#666", "#444", "#8c8c8c"][
-                    (i * 7 + Math.floor(i / 8)) % 4
-                  ],
-                }}
-              />
-            ))}
-          </div>
-        );
-      })}
+      </AbsoluteFill>
       {imageLayers}
       <Freeze frame={sourceFrame}>
         {visibleOverlays.map((item) => {
@@ -435,7 +486,7 @@ export function TimelineVideo({
                 durationInFrames={count}
                 layout="none"
               >
-                <Overlay item={item} frames={count} project={project} />
+                <Overlay item={item} frames={count} project={projectEyes} />
               </Sequence>
             )
           );

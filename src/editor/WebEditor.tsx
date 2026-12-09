@@ -1,20 +1,25 @@
 import {
+  Fragment,
   useId,
   useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
+  type DragEvent,
+  type MouseEvent,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import type { Preview } from "../App";
 import {
+  clipEffectsSchema,
   defaultSubjectBlur,
   fps,
   maxSubjectBlur,
   overlaySchema,
   toFrame,
   type EditRange,
+  type ClipEffects,
   type EmojiPart,
   type OverlayData,
   type Suggestion,
@@ -49,6 +54,7 @@ type RequestPreview = (
   media: MediaCommand[],
   subjectFile?: File,
   analysis?: { signal: AbortSignal; progress: (value: number) => void },
+  immediate?: boolean,
 ) => Promise<void>;
 const seconds = (frames: number) => (frames / fps).toFixed(2) + "초";
 const tools = {
@@ -213,7 +219,9 @@ export function WebEditor({
   setGesture,
   beginSubject,
   toggleLayer,
+  clipPicker,
   placeClip,
+  previewRemoveClip,
   renameLayer,
   previewOutputDuration,
 }: {
@@ -231,14 +239,18 @@ export function WebEditor({
   setGesture: (gesture?: LayerGesture) => void;
   beginSubject?: { range: EditRange; frame: number };
   toggleLayer: (id: string) => void;
+  clipPicker: ReactNode;
   placeClip: (
     session: Session,
     id: string,
     from: number,
     frames: number,
     videoStart?: number,
+    effects?: ClipEffects,
+    immediate?: boolean,
   ) => Promise<void>;
   renameLayer: (id: string, name: string) => void;
+  previewRemoveClip: (session: Session, id: string) => void;
   previewOutputDuration: (session: Session, duration?: number) => void;
 }) {
   const [tool, setTool] = useState<Tool>("trim");
@@ -252,6 +264,13 @@ export function WebEditor({
   const [picking, setPicking] = useState(Boolean(beginSubject));
   const [subjectClipId, setSubjectClipId] = useState<string>();
   const [selectedClip, setSelectedClip] = useState<string>();
+  const [contextMenu, setContextMenu] = useState<{
+    id: string;
+    x: number;
+    y: number;
+    host: HTMLElement;
+    fixed?: boolean;
+  }>();
   const [subjectPick, setSubjectPick] = useState<{
     x: number;
     y: number;
@@ -310,6 +329,8 @@ export function WebEditor({
       draft.timeline?.outputDurationMs !== session.timeline?.outputDurationMs ||
       draft.timeline?.positions !== session.timeline?.positions ||
       draft.timeline?.images !== session.timeline?.images ||
+      draft.timeline?.clipEffects !== session.timeline?.clipEffects ||
+      draft.timeline?.removedClipIds !== session.timeline?.removedClipIds ||
       draft.timeline?.appendedVideoIds !== session.timeline?.appendedVideoIds ||
       draft.timeline?.videoWindows !== session.timeline?.videoWindows);
   const appliedTrim = draft.commands.findLast(({ type }) => type === "trim");
@@ -362,7 +383,7 @@ export function WebEditor({
 
   useLayoutEffect(() => {
     const changes: Partial<OverlayData> | undefined =
-      gesture?.id === overlayId
+      gesture && (gesture.id === overlayId || gesture.id === selectedClip)
         ? gesture.changes
         : videoSelected && tool === "trim"
           ? videoTrim
@@ -407,7 +428,7 @@ export function WebEditor({
       if (input instanceof HTMLInputElement) input.value = String(value);
     }
     syncedFields.current = { reset, values: fields };
-  }, [gesture, formId, overlayId, videoSelected, videoTrim, tool, reset]);
+  }, [gesture, formId, overlayId, selectedClip, videoSelected, videoTrim, tool, reset]);
 
   function markDirty() {
     setBase(base ?? session);
@@ -437,6 +458,7 @@ export function WebEditor({
       media?: MediaCommand[];
       subjectFile?: File;
     },
+    immediate = false,
   ) {
     if (busy.current || stale || preview) return;
     busy.current = true;
@@ -450,7 +472,7 @@ export function WebEditor({
       await request(session, operations, media, subjectFile, {
         signal: controller.signal,
         progress: setAnalysisProgress,
-      });
+      }, immediate);
       setBase(undefined);
       setVideoTrim(undefined);
     } catch (reason) {
@@ -598,6 +620,17 @@ export function WebEditor({
   }
 
   const disabled = Boolean(preview) || pending || stale;
+  function openLayerMenu(event: MouseEvent<HTMLLIElement>, id: string) {
+    if (disabled) return;
+    event.preventDefault();
+    setContextMenu({
+      id,
+      x: event.clientX,
+      y: event.clientY,
+      host: event.currentTarget,
+      fixed: true,
+    });
+  }
   function updateGesture(next?: LayerGesture) {
     if (!disabled && next) markDirty();
     setGesture(next);
@@ -612,9 +645,32 @@ export function WebEditor({
   const activeEdit = preview ?? session;
   const [renaming, setRenaming] = useState<string>();
   const resize = useRef<{ pointer: number; initialFrame: number }>(undefined);
-  const selectedAsset = [...session.clips.slice(1), ...session.images].find(
-    ({ id }) => id === selectedClip,
+  const removedClips = activeEdit.timeline?.removedClipIds ?? [];
+  const selectedAsset = [...session.clips, ...session.images].find(
+    ({ id }) => id === selectedClip && !removedClips.includes(id),
   );
+  const originalSelected = selectedAsset?.id === session.source.id;
+  function clearCanvasSelection() {
+    setContextMenu(undefined);
+    if (!selectedAsset && !overlay) return;
+    setSelectedClip(undefined);
+    selectLayer("video");
+    setGesture(undefined);
+  }
+  function removeCanvasLayer(id: string) {
+    setContextMenu(undefined);
+    if (session.overlays.some((item) => item.id === id)) {
+      void submit(() => ({ operations: [{ type: "removeOverlay", id }] }));
+      return;
+    }
+    try {
+      previewRemoveClip(session, id);
+      clearCanvasSelection();
+      setBase(undefined);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "레이어를 삭제할 수 없습니다.");
+    }
+  }
   function spansFor(id: string) {
     const image = activeEdit.timeline?.images?.find((item) => item.id === id);
     return image
@@ -626,17 +682,49 @@ export function WebEditor({
     from: number,
     frames: number,
     videoStart?: number,
+    form?: HTMLFormElement,
+    immediate = false,
   ) {
     if (disabled) return;
+    if (immediate) setPending(true);
     setError("");
     try {
-      await placeClip(session, id, from, frames, videoStart);
+      const data = form && new FormData(form);
+      const effects = data && readClipEffects(data);
+      await placeClip(session, id, from, frames, videoStart, effects, immediate);
+      setBase(undefined);
     } catch (reason) {
       setError(
         reason instanceof Error ? reason.message : "클립을 배치할 수 없습니다.",
       );
+    } finally {
+      if (immediate) setPending(false);
     }
   }
+  function beginClipDrag(event: DragEvent<HTMLButtonElement>, id: string, from?: number) {
+    event.dataTransfer.setData("text/plain", id);
+    const bounds = event.currentTarget.closest(".web-layer-track")?.getBoundingClientRect();
+    const offset = from !== undefined && bounds?.width
+      ? Math.round(((event.clientX - bounds.left) / bounds.width) * layout.frames) - from
+      : 0;
+    event.dataTransfer.setData("application/x-hams-clip-offset", String(offset));
+  }
+
+  function dropClip(
+    event: DragEvent<HTMLElement>, id: string, length: number, from?: number,
+  ) {
+    if (disabled || event.dataTransfer.getData("text/plain") !== id) return;
+    event.preventDefault();
+    const bounds = event.currentTarget.closest(".web-layer-track")?.getBoundingClientRect();
+    const offset = Number(event.dataTransfer.getData("application/x-hams-clip-offset"));
+    if (!bounds?.width) return;
+    const target = Math.max(0,
+      Math.round(((event.clientX - bounds.left) / bounds.width) * layout.frames) -
+      (Number.isSafeInteger(offset) ? offset : 0),
+    );
+    if (target !== from) void place(id, target, length, undefined, undefined, true);
+  }
+
   function layerName(
     id: string,
     fallback: string,
@@ -718,11 +806,13 @@ export function WebEditor({
             next,
             end - next,
             video ? start + next - from : undefined,
+            undefined,
+            true,
           );
       } else {
         const next = Math.max(from + 1, Math.min(limit, target));
         if (next !== end)
-          void place(id, from, next - from, video ? start : undefined);
+          void place(id, from, next - from, video ? start : undefined, undefined, true);
       }
     };
     return (["start", "end"] as const).map((edge) => {
@@ -801,12 +891,14 @@ export function WebEditor({
       </button>
     );
   }
+  const originalFrom = layout.segments.find(({ clip }) => clip === 0)?.from;
   const originalSegments = layout.visibleSegments.filter(
     ({ clip }) => session.clips[clip].id === session.source.id,
   );
   const layers = (
     <>
-      <li>
+      {!removedClips.includes(session.source.id) &&
+      <li onContextMenu={(event) => openLayerMenu(event, session.source.id)}>
         <div className="layer-heading">
           {eye(session.source.id, "원본 영상")}
           <button
@@ -837,6 +929,16 @@ export function WebEditor({
             markDirty();
             setVideoTrim((value) => ({ ...value, ...changes }));
           }}
+          commit={(changes) => {
+            const startMs = changes.startMs ?? videoRange.startMs;
+            const endMs = changes.endMs ?? videoRange.endMs;
+            setVideoTrim(undefined);
+            if (startMs !== videoRange.startMs || endMs !== videoRange.endMs) {
+              void submit(() => ({
+                media: [mediaCommand.parse({ type: "trim", startMs, endMs })],
+              }), true);
+            }
+          }}
           cancel={() => {
             setVideoTrim(videoTrim);
             setReset((value) => value + 1);
@@ -846,11 +948,17 @@ export function WebEditor({
             className="web-segments"
             role="group"
             aria-label="출력 구간 시작점"
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={(event) => dropClip(
+              event, session.source.id, session.source.frames, originalFrom,
+            )}
           >
             {originalSegments.map(({ from, frames }) => (
               <button
                 key={from}
                 type="button"
+                draggable={!disabled}
+                onDragStart={(event) => beginClipDrag(event, session.source.id, originalFrom)}
                 aria-current={frame >= from && frame < from + frames}
                 aria-label={`${session.source.file.name}, 출력 ${seconds(from)}부터 ${seconds(from + frames)}까지`}
                 onClick={() => seek(from)}
@@ -864,8 +972,10 @@ export function WebEditor({
             ))}
           </div>
         </LayerTrack>
-      </li>
-      {[...session.clips.slice(1), ...session.images].map((asset) => {
+      </li>}
+      {[...session.clips.slice(1), ...session.images]
+        .filter(({ id }) => !removedClips.includes(id))
+        .map((asset) => {
         const spans = spansFor(asset.id);
         const visibleSpans = spans.filter(({ from }) => from < layout.frames);
         const label =
@@ -875,7 +985,7 @@ export function WebEditor({
             ? Number(asset.frames)
             : (spans[0]?.frames ?? fps * 3);
         return (
-          <li key={asset.id}>
+          <li key={asset.id} onContextMenu={(event) => openLayerMenu(event, asset.id)}>
             <div className="layer-heading">
               {eye(asset.id, label)}
               {layerName(
@@ -900,33 +1010,14 @@ export function WebEditor({
             <div
               className="web-layer-track"
               onDragOver={(event) => event.preventDefault()}
-              onDrop={(event) => {
-                if (event.dataTransfer.getData("text/plain") !== asset.id)
-                  return;
-                event.preventDefault();
-                const bounds = event.currentTarget.getBoundingClientRect();
-                if (bounds.width)
-                  void place(
-                    asset.id,
-                    Math.max(
-                      0,
-                      Math.round(
-                        ((event.clientX - bounds.left) / bounds.width) *
-                          layout.frames,
-                      ),
-                    ),
-                    length,
-                  );
-              }}
+              onDrop={(event) => dropClip(event, asset.id, length, spans[0]?.from)}
             >
               {!spans.length && (
                 <button
                   type="button"
                   draggable={!disabled}
-                  onDragStart={(event) =>
-                    event.dataTransfer.setData("text/plain", asset.id)
-                  }
-                  onClick={() => void place(asset.id, frame, length)}
+                  onDragStart={(event) => beginClipDrag(event, asset.id)}
+                  onClick={() => void place(asset.id, frame, length, undefined, undefined, true)}
                   style={{ left: 0, width: "100%" }}
                 >
                   현재 위치에 배치
@@ -937,9 +1028,7 @@ export function WebEditor({
                   key={from}
                   type="button"
                   draggable={!disabled}
-                  onDragStart={(event) =>
-                    event.dataTransfer.setData("text/plain", asset.id)
-                  }
+                  onDragStart={(event) => beginClipDrag(event, asset.id, spans[0]?.from)}
                   onClick={() => {
                     setDurationSelected(false);
                     setSelectedClip(asset.id);
@@ -968,7 +1057,7 @@ export function WebEditor({
         );
       })}
       {(preview?.overlays ?? session.overlays).map((item) => (
-        <li key={item.id}>
+        <li key={item.id} onContextMenu={(event) => openLayerMenu(event, item.id)}>
           <div className="layer-heading">
             {eye(
               item.id,
@@ -993,7 +1082,9 @@ export function WebEditor({
               item.outputTime ? Math.max(outputDuration, item.endMs) : duration
             }
             disabled={disabled}
+            movable
             choose={(target) => {
+              setSelectedClip(undefined);
               selectLayer(item.id, item.kind);
               if (target !== undefined) seek(target);
               else pause();
@@ -1007,6 +1098,17 @@ export function WebEditor({
                 },
               })
             }
+            commit={(changes) => {
+              const startMs = changes.startMs ?? item.startMs;
+              const endMs = changes.endMs ?? item.endMs;
+              if (startMs === item.startMs && endMs === item.endMs) {
+                if (gesture?.id === item.id) setGesture(undefined);
+                return;
+              }
+              void submit(() => ({
+                operations: [{ type: "updateOverlay", id: item.id, changes }],
+              }), true);
+            }}
             cancel={() => {
               setGesture(gesture);
               setReset((value) => value + 1);
@@ -1017,30 +1119,32 @@ export function WebEditor({
     </>
   );
   const addLayers = Object.entries(layerNames).map(([type, label]) => (
-    <button
-      type="button"
-      key={type}
-      disabled={disabled}
-      onClick={() => {
-        setSelectedClip(undefined);
-        selectLayer("", type as OverlayData["kind"]);
-        if (type === "subject") {
-          const target = subjectClips.find(
-            ({ id }) =>
-              id === selectedClip ||
-              (!selectedClip && videoSelected && id === session.source.id),
-          );
-          startSubjectPick(
-            target?.id ??
-              (currentSegment
-                ? session.clips[currentSegment.clip].id
-                : subjectClips[0]?.id),
-          );
-        }
-      }}
-    >
-      {label} 추가
-    </button>
+    <Fragment key={type}>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => {
+          setSelectedClip(undefined);
+          selectLayer("", type as OverlayData["kind"]);
+          if (type === "subject") {
+            const target = subjectClips.find(
+              ({ id }) =>
+                id === selectedClip ||
+                (!selectedClip && videoSelected && id === session.source.id),
+            );
+            startSubjectPick(
+              target?.id ??
+                (currentSegment
+                  ? session.clips[currentSegment.clip].id
+                  : subjectClips[0]?.id),
+            );
+          }
+        }}
+      >
+        {label} 추가
+      </button>
+      {type === "emoji" && clipPicker}
+    </Fragment>
   ));
   return (
     <>
@@ -1118,22 +1222,72 @@ export function WebEditor({
         <CanvasLayerHandles
           host={canvasHost}
           frame={frame}
-          overlays={session.overlays.filter(
-            ({ id }) => !session.hidden?.includes(id),
-          )}
-          selected={overlay?.id}
+          overlays={[
+            ...session.overlays,
+            ...[...session.clips, ...session.images].map(({ id }) => ({
+              id,
+              kind: "clip" as const,
+              position: { x: 0.5, y: 0.5 },
+              motion: "still" as const,
+              ...session.timeline?.clipEffects?.[id],
+            })),
+          ].filter(({ id }) => !session.hidden?.includes(id) && !removedClips.includes(id))}
+          selected={selectedAsset?.id ?? overlay?.id}
           disabled={disabled || picking}
           gesture={gesture}
           choose={(item) => {
-            selectLayer(item.id, item.kind);
+            setContextMenu(undefined);
+            if (item.kind === "clip") {
+              if (selectedClip !== item.id) {
+                selectLayer("video");
+                setGesture(undefined);
+                setSelectedClip(item.id);
+              }
+            } else {
+              setSelectedClip(undefined);
+              selectLayer(item.id, item.kind);
+            }
             pause();
           }}
+          clear={clearCanvasSelection}
+          openContext={(id, x, y) => setContextMenu({ id, x, y, host: canvasHost })}
           change={updateGesture}
           cancel={(previous) => {
             setGesture(previous);
             setReset((value) => value + 1);
           }}
         />
+      )}
+      {contextMenu && !disabled && createPortal(
+        <div
+          data-player-context-menu=""
+          className="web-player-context-menu"
+          style={{
+            position: contextMenu.fixed ? "fixed" : undefined,
+            left: Math.max(0, Math.min(contextMenu.x,
+              (contextMenu.fixed ? document.documentElement.clientWidth : contextMenu.host.clientWidth) - 132,
+            )),
+            top: Math.max(0, Math.min(contextMenu.y,
+              (contextMenu.fixed ? document.documentElement.clientHeight : contextMenu.host.clientHeight) - 42,
+            )),
+          }}
+        >
+          <button
+            type="button"
+            autoFocus
+            onBlur={() => setContextMenu(undefined)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.stopPropagation();
+                setContextMenu(undefined);
+              }
+            }}
+            onClick={() => removeCanvasLayer(contextMenu.id)}
+          >
+            레이어 삭제
+          </button>
+        </div>,
+        contextMenu.host,
       )}
       <WebTimeline
         clips={session.clips}
@@ -1253,7 +1407,8 @@ export function WebEditor({
           )}
           {!durationSelected && selectedAsset && (
             <form
-              key={selectedAsset.id + ":" + session.version}
+              id={formId}
+              key={`${selectedAsset.id}/${draft.version}/${reset}`}
               onSubmit={(event) => {
                 event.preventDefault();
                 const data = new FormData(event.currentTarget);
@@ -1262,7 +1417,9 @@ export function WebEditor({
                   "frames" in selectedAsset
                     ? Number(selectedAsset.frames)
                     : toFrame(Number(data.get("length")));
-                void place(selectedAsset.id, from, length);
+                void place(
+                  selectedAsset.id, from, length, undefined, event.currentTarget,
+                );
               }}
             >
               <fieldset disabled={disabled}>
@@ -1270,7 +1427,9 @@ export function WebEditor({
                   {activeEdit.timeline?.layerNames?.[selectedAsset.id] ??
                     selectedAsset.file.name}
                 </legend>
-                <label>
+                {originalSelected ? (
+                  <input type="hidden" name="position" value={0} />
+                ) : <label>
                   출력 시작 (ms)
                   <input
                     name="position"
@@ -1286,7 +1445,7 @@ export function WebEditor({
                         fps,
                     )}
                   />
-                </label>
+                </label>}
                 {!("frames" in selectedAsset) && (
                   <label>
                     표시 길이 (ms)
@@ -1304,11 +1463,16 @@ export function WebEditor({
                     />
                   </label>
                 )}
-                <button type="submit">배치 미리보기</button>
-                <button
+                <ClipEffectFields
+                  effects={activeEdit.timeline?.clipEffects?.[selectedAsset.id]}
+                />
+                <button type="submit">{originalSelected ? "미리보기" : "배치 미리보기"}</button>
+                {!originalSelected && <button
                   type="button"
                   onClick={(event) => {
-                    const data = new FormData(event.currentTarget.form!);
+                    const form = event.currentTarget.form;
+                    if (!form?.reportValidity()) return;
+                    const data = new FormData(form);
                     const length =
                       "frames" in selectedAsset
                         ? Number(selectedAsset.frames)
@@ -1325,11 +1489,11 @@ export function WebEditor({
                         .filter(({ id }) => id !== selectedAsset.id)
                         .map(({ from, frames }) => from + frames),
                     );
-                    void place(selectedAsset.id, end, length);
+                    void place(selectedAsset.id, end, length, undefined, form);
                   }}
                 >
                   마지막 클립 뒤에 붙이기
-                </button>
+                </button>}
               </fieldset>
             </form>
           )}
@@ -1693,11 +1857,12 @@ export function WebEditor({
                             크기 (px)
                             <input
                               name="size"
+                              key={kind}
                               type="number"
                               required
                               min={8}
                               max={240}
-                              defaultValue={overlay?.size ?? 48}
+                              defaultValue={overlay?.size ?? (kind === "emoji" ? 60 : 48)}
                             />
                           </label>
                           {kind === "text" && (
@@ -1829,7 +1994,7 @@ export function WebEditor({
               드래그 변경 취소
             </button>
           )}
-          {!preview && !durationSelected && (
+          {!preview && !durationSelected && !selectedAsset && (
             <button
               className="web-preview-button"
               type="submit"
@@ -1842,6 +2007,71 @@ export function WebEditor({
           {footer}
         </div>
       </aside>
+    </>
+  );
+}
+
+function readClipEffects(data: FormData) {
+  const endX = optionalNumber(data, "endX");
+  const endY = optionalNumber(data, "endY");
+  if ((endX === undefined) !== (endY === undefined)) {
+    throw new Error("끝 위치의 가로와 세로를 함께 입력하세요.");
+  }
+  return clipEffectsSchema.parse({
+    position: { x: Number(data.get("x")), y: Number(data.get("y")) },
+    endPosition: endX === undefined ? undefined : { x: endX, y: endY },
+    size: optionalNumber(data, "size"),
+    motion: data.get("motion"),
+    easing: data.get("easing") || undefined,
+    ...Object.fromEntries(effectFields.map(([field]) => [field, optionalNumber(data, field)])),
+  });
+}
+
+function ClipEffectFields({ effects }: { effects?: ClipEffects }) {
+  const positions = [
+    ["x", "가로 위치", effects?.position.x ?? 0.5, true],
+    ["y", "세로 위치", effects?.position.y ?? 0.5, true],
+    ["endX", "끝 가로 위치", effects?.endPosition?.x, false],
+    ["endY", "끝 세로 위치", effects?.endPosition?.y, false],
+  ] as const;
+  return (
+    <>
+      <label>
+        크기 (px)
+        <input name="size" type="number" min={8} max={240}
+          defaultValue={effects?.size} placeholder="화면에 맞춤" />
+      </label>
+      {positions.map(([field, label, value, required]) => (
+        <label key={field}>
+          {label}
+          <input name={field} type="number" step="any" min={0} max={1}
+            defaultValue={value} required={required} />
+        </label>
+      ))}
+      <label>
+        움직임
+        <select name="motion" defaultValue={effects?.motion ?? "still"}>
+          {Object.entries(motions).map(([value, label]) => (
+            <option key={value} value={value}>{label}</option>
+          ))}
+        </select>
+      </label>
+      <label>
+        속도 곡선
+        <select name="easing" defaultValue={effects?.easing ?? ""}>
+          <option value="">기본</option>
+          {Object.entries(curves).map(([value, label]) => (
+            <option key={value} value={value}>{label}</option>
+          ))}
+        </select>
+      </label>
+      {effectFields.map(([field, label, min, max]) => (
+        <label key={field}>
+          {label}
+          <input name={field} type="number" step="any" min={min} max={max}
+            defaultValue={effects?.[field]} />
+        </label>
+      ))}
     </>
   );
 }

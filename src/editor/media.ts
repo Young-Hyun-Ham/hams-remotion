@@ -5,9 +5,10 @@ export type Source = Awaited<ReturnType<typeof readVideo>>;
 export async function readImage(file: File, signal: AbortSignal) {
   signal.throwIfAborted();
   const bitmap = await createImageBitmap(file);
+  const { width, height } = bitmap;
   bitmap.close();
   signal.throwIfAborted();
-  return { id: crypto.randomUUID(), file, src: URL.createObjectURL(file) };
+  return { id: crypto.randomUUID(), file, src: URL.createObjectURL(file), width, height };
 }
 
 export type ImageSource = Awaited<ReturnType<typeof readImage>>;

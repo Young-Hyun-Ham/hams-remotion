@@ -13,6 +13,7 @@ import {
   fps,
   suggestionSchema,
   toFrame,
+  type ClipEffects,
   type EditRange,
   type OverlayData,
   type Suggestion,
@@ -507,8 +508,8 @@ export default function App({ studio }: { studio?: StudioEditor }) {
         return data;
       });
     const connectionError = studio
-      ? "편집 API에 연결할 수 없습니다. npm run studio:edit로 Studio를 시작해 주세요."
-      : "편집 API에 연결할 수 없습니다. npm run dev:api가 실행 중인지 확인해 주세요.";
+      ? "편집 API에 연결할 수 없습니다. Studio를 시작해 주세요."
+      : "편집 API에 연결할 수 없습니다. API가 실행 중인지 확인해 주세요.";
     const response = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -875,6 +876,7 @@ export default function App({ studio }: { studio?: StudioEditor }) {
     media: MediaCommand[],
     subjectFile?: File,
     analysis?: { signal: AbortSignal; progress: (value: number) => void },
+    immediate = false,
   ) {
     if (live.current !== snapshot)
       throw new Error("편집 상태가 변경됐습니다. 최신 상태를 불러와 주세요.");
@@ -893,7 +895,9 @@ export default function App({ studio }: { studio?: StudioEditor }) {
       subjectFile,
       analysis?.progress,
     );
-    if (!show(proposal))
+    if (immediate) {
+      commitTimelineEdit(proposal);
+    } else if (!show(proposal))
       throw new Error(
         "편집 상태 또는 미리보기가 변경됐습니다. 다시 시도해 주세요.",
       );
@@ -981,9 +985,19 @@ export default function App({ studio }: { studio?: StudioEditor }) {
   }
 
   function apply(proposal: Preview) {
+    if (openPreview.current === proposal) commitEdit(proposal);
+  }
+
+  function commitTimelineEdit(proposal: Preview) {
+    if (openPreview.current || !commitEdit(proposal)) {
+      throw new Error("편집 상태가 변경됐거나 확인이 필요한 인물 배경 구간이 있습니다.");
+    }
+    seekTo(player.current?.getCurrentFrame() ?? 0);
+  }
+
+  function commitEdit(proposal: Preview) {
     const current = live.current;
-    if (current !== proposal.session || openPreview.current !== proposal)
-      return;
+    if (current !== proposal.session) return false;
     if (
       unconfirmedSubjectRanges(
         proposal.overlays.filter(({ id }) => !proposal.hidden?.includes(id)),
@@ -995,7 +1009,7 @@ export default function App({ studio }: { studio?: StudioEditor }) {
         ).visibleSegments,
       ).length
     )
-      return;
+      return false;
     commit({
       ...current,
       ...editState(proposal),
@@ -1003,6 +1017,7 @@ export default function App({ studio }: { studio?: StudioEditor }) {
       undo: [...current.undo, editState(current)],
       redo: [],
     });
+    return true;
   }
 
   function toggleLayer(id: string) {
@@ -1052,6 +1067,8 @@ export default function App({ studio }: { studio?: StudioEditor }) {
     from: number,
     frames: number,
     videoStart?: number,
+    effects?: ClipEffects,
+    immediate = false,
   ) {
     if (live.current !== snapshot || openPreview.current)
       throw new Error("최신 편집 상태를 확인해 주세요.");
@@ -1065,13 +1082,16 @@ export default function App({ studio }: { studio?: StudioEditor }) {
     }
     const index = snapshot.clips.findIndex((clip) => clip.id === id);
     const timeline: TimelineOptions = { ...snapshot.timeline };
+    if (effects) {
+      timeline.clipEffects = { ...timeline.clipEffects, [id]: effects };
+    }
     let media: MediaCommand[] = [];
     if (index < 0) {
       timeline.images = [
         ...(timeline.images ?? []).filter((item) => item.id !== id),
         { id, from, frames },
       ];
-    } else {
+    } else if (id !== snapshot.source.id || !effects) {
       const previous = compileTimeline(
         snapshot.clips,
         snapshot.commands,
@@ -1130,7 +1150,12 @@ export default function App({ studio }: { studio?: StudioEditor }) {
       signal,
       () => {},
     );
-    if (!show({ ...proposal, session: snapshot }))
+    const candidate = { ...proposal, session: snapshot };
+    if (immediate) {
+      commitTimelineEdit(candidate);
+      return;
+    }
+    if (!show(candidate))
       throw new Error("편집 상태가 변경됐습니다.");
     if (!studio) previewSeek.current = from;
   }
@@ -1147,6 +1172,21 @@ export default function App({ studio }: { studio?: StudioEditor }) {
       [direction]: current[direction].slice(0, -1),
       [opposite]: [...current[opposite], editState(current)],
     });
+  }
+
+  function previewRemoveClip(snapshot: Session, id: string) {
+    if (live.current !== snapshot || openPreview.current)
+      throw new Error("최신 편집 상태를 확인해 주세요.");
+    if (![...snapshot.clips, ...snapshot.images].some((clip) => clip.id === id))
+      return;
+    const timeline = {
+      ...snapshot.timeline,
+      removedClipIds: [...new Set([...(snapshot.timeline?.removedClipIds ?? []), id])],
+    };
+    const currentFrame = player.current?.getCurrentFrame() ?? 0;
+    if (show({ ...snapshot, timeline, session: snapshot, origin: "manual" })) {
+      previewSeek.current = currentFrame;
+    }
   }
 
   async function download() {
@@ -1215,6 +1255,23 @@ export default function App({ studio }: { studio?: StudioEditor }) {
         return { ...item, ...changes, eyeOffset };
       })
     : visible;
+  const clipGesture = currentGesture && session &&
+    (session.images.some(({ id }) => id === currentGesture.id) ||
+      session.clips.some(({ id }) => id === currentGesture.id))
+    ? currentGesture
+    : undefined;
+  const workingTimeline = clipGesture ? {
+    ...edit?.timeline,
+    clipEffects: {
+      ...edit?.timeline?.clipEffects,
+      [clipGesture.id]: {
+        position: { x: 0.5, y: 0.5 },
+        motion: "still" as const,
+        ...edit?.timeline?.clipEffects?.[clipGesture.id],
+        ...clipGesture.changes,
+      },
+    },
+  } : edit?.timeline;
   const project: TimelineVideoProps = {
     clips: (clips ?? []).map(
       ({ id, src, durationMs, frames, width, height }) => ({
@@ -1226,7 +1283,7 @@ export default function App({ studio }: { studio?: StudioEditor }) {
         height,
       }),
     ),
-    timeline: edit?.timeline,
+    timeline: workingTimeline,
     hidden: edit?.hidden,
     images: session?.images,
     overlays: workingOverlays,
@@ -1365,6 +1422,21 @@ export default function App({ studio }: { studio?: StudioEditor }) {
       )}
     </>
   );
+  const clipPicker = source && (
+    <label className="file-button">
+      클립 추가
+      <input
+        type="file"
+        multiple
+        accept="video/*,.mp4,.mov,.webm,image/jpeg,image/png,image/gif,image/webp"
+        onChange={(event) => {
+          const files = Array.from(event.currentTarget.files ?? []);
+          if (files.length) void select(files, true);
+          event.currentTarget.value = "";
+        }}
+      />
+    </label>
+  );
   const controls = (
     <>
       <header className="editor-header">
@@ -1383,21 +1455,7 @@ export default function App({ studio }: { studio?: StudioEditor }) {
             }}
           />
         </label>
-        {source && (
-          <label className="file-button">
-            클립 추가
-            <input
-              type="file"
-              multiple
-              accept="video/*,.mp4,.mov,.webm,image/jpeg,image/png,image/webp"
-              onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? []);
-                if (files.length) void select(files, true);
-                event.currentTarget.value = "";
-              }}
-            />
-          </label>
-        )}
+        {studio && clipPicker}
       </header>
       {studio && clips?.length && (
         <ol className="editor-clips">
@@ -1456,7 +1514,9 @@ export default function App({ studio }: { studio?: StudioEditor }) {
                 : 0)
             }
             toggleLayer={toggleLayer}
+            clipPicker={clipPicker}
             placeClip={placeClip}
+            previewRemoveClip={previewRemoveClip}
             renameLayer={renameLayer}
             previewOutputDuration={previewOutputDuration}
             beginSubject={

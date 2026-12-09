@@ -1,8 +1,9 @@
 import { useEffect, useEffectEvent, useState, useRef } from "react";
 import { createPortal } from "react-dom";
-import type { OverlayData } from "./edits";
+import type { ClipEffects, OverlayData } from "./edits";
 
 export type LayerGesture = { id: string; changes: Partial<OverlayData> };
+type CanvasLayer = ClipEffects & { id: string; kind: OverlayData["kind"] | "clip" };
 type Mode = "move" | "resize" | "rotate";
 type Bounds = {
   x: number;
@@ -15,7 +16,7 @@ type Direction = { x: number; y: number; label: string };
 type Drag = {
   pointer: number;
   mode: Mode;
-  item: OverlayData;
+  item: CanvasLayer;
   previous?: LayerGesture;
   x: number;
   y: number;
@@ -45,9 +46,19 @@ const edges: Direction[] = [
 
 function measureLayer(element: HTMLElement, composition: HTMLElement): Bounds {
   const style = getComputedStyle(element);
-  const matrix = new DOMMatrixReadOnly(
+  let matrix = new DOMMatrixReadOnly(
     style.transform === "none" ? undefined : style.transform,
   );
+  for (
+    let parent = element.parentElement;
+    parent && parent !== composition;
+    parent = parent.parentElement
+  ) {
+    const transform = getComputedStyle(parent).transform;
+    if (transform !== "none") {
+      matrix = new DOMMatrixReadOnly(transform).multiply(matrix);
+    }
+  }
   const rect = element.getBoundingClientRect();
   const scale =
     composition.getBoundingClientRect().width / composition.offsetWidth;
@@ -79,7 +90,7 @@ function resizeCursor({ x, y }: Direction, angle: number) {
   ];
 }
 
-function moveLayer(item: OverlayData, dx: number, dy: number) {
+function moveLayer(item: CanvasLayer, dx: number, dy: number) {
   const scrolling =
     !item.endPosition &&
     (item.motion === "scrollLeft" || item.motion === "scrollRight");
@@ -113,16 +124,20 @@ export function CanvasLayerHandles({
   gesture,
   disabled,
   choose,
+  clear,
+  openContext,
   change,
   cancel,
 }: {
   host: HTMLDivElement;
   frame: number;
-  overlays: OverlayData[];
+  overlays: CanvasLayer[];
   selected?: string;
   gesture?: LayerGesture;
   disabled: boolean;
-  choose: (item: OverlayData) => void;
+  choose: (item: CanvasLayer) => void;
+  clear: () => void;
+  openContext: (id: string, x: number, y: number) => void;
   change: (gesture: LayerGesture) => void;
   cancel: (previous?: LayerGesture) => void;
 }) {
@@ -193,10 +208,15 @@ export function CanvasLayerHandles({
       !(event.target instanceof Element)
     )
       return;
+    if (event.target.closest("[data-player-context-menu]")) return;
     const handle = event.target.closest<HTMLElement>("[data-transform-mode]");
     const element = handle
       ? selectedElement()
       : event.target.closest<HTMLElement>("[data-web-overlay]");
+    if (!handle && !element) {
+      clear();
+      return;
+    }
     const source = overlays.find(
       ({ id }) => id === element?.dataset.webOverlay,
     );
@@ -261,7 +281,7 @@ export function CanvasLayerHandles({
       let nextY = axisY
         ? stretchAxis(scaleY, bounds.height, local.y, axisY)
         : scaleY;
-      const uniform = item.kind === "emoji";
+      const uniform = item.kind === "emoji" || item.kind === "clip";
       if (uniform) {
         const width = axisX * bounds.width;
         const height = axisY * bounds.height;
@@ -314,6 +334,19 @@ export function CanvasLayerHandles({
     if (event.type === "pointercancel") cancel(current.previous);
   });
 
+  const context = useEffectEvent((event: MouseEvent) => {
+    if (disabled || !(event.target instanceof Element) ||
+      event.target.closest("[data-player-context-menu]")) return;
+    const target = event.target.closest<HTMLElement>("[data-web-overlay]");
+    const item = overlays.find(({ id }) => id === selected) ??
+      overlays.find(({ id }) => id === target?.dataset.webOverlay);
+    if (!item) return;
+    event.preventDefault();
+    if (item.id !== selected) choose(item);
+    const rect = host.getBoundingClientRect();
+    openContext(item.id, event.clientX - rect.left, event.clientY - rect.top);
+  });
+
   useEffect(() => {
     const owner = host.ownerDocument;
     const listeners = [
@@ -322,10 +355,12 @@ export function CanvasLayerHandles({
       ["pointercancel", finish],
     ] as const;
     host.addEventListener("pointerdown", start);
+    host.addEventListener("contextmenu", context);
     for (const [name, listener] of listeners)
       owner.addEventListener(name, listener);
     return () => {
       host.removeEventListener("pointerdown", start);
+      host.removeEventListener("contextmenu", context);
       for (const [name, listener] of listeners)
         owner.removeEventListener(name, listener);
     };
